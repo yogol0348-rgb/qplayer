@@ -164,10 +164,13 @@ jobs:
             echo "::error::unresolved conflicts"; exit 1
           fi
           # In-app updates (check, download and installer verification) follow this fork.
+          # The checker's tests assert those URLs, so they move with it.
           f=$(git ls-files '*/ReleaseUpdateChecker.java' | grep -v '/test/' | head -1)
           grep -q "repos/$UPSTREAM/releases/latest" "$f" ||
             { echo "::error::release API URL not found in $f" | tee -a ../logs/patch.log; exit 1; }
-          sed -i "s#$UPSTREAM/releases#$GITHUB_REPOSITORY/releases#g" "$f"
+          for g in "$f" $(git ls-files '*/ReleaseUpdateCheckerTest.java'); do
+            sed -i "s#$UPSTREAM/releases#$GITHUB_REPOSITORY/releases#g" "$g"
+          done
           grep -n "/releases" "$f"
           git status --short
 
