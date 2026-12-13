@@ -284,6 +284,32 @@ jobs:
           path: src/kmp/dist/*
           if-no-files-found: error
 
+      # Job logs need admin rights; annotations are public, so surface the cause there.
+      - name: Annotate the failure
+        if: failure()
+        shell: pwsh
+        run: |
+          function Esc([string]$s) { $s.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A') }
+          $count = 0
+          foreach ($f in Get-ChildItem src/kmp/core/build/test-results/test/*.xml -ErrorAction SilentlyContinue) {
+            [xml]$x = Get-Content -Raw -LiteralPath $f.FullName
+            foreach ($tc in $x.testsuite.testcase) {
+              $fail = if ($tc.failure) { $tc.failure } else { $tc.error }
+              if (-not $fail) { continue }
+              $text = if ($fail.'#text') { $fail.'#text' } else { $fail.message }
+              $head = ($text -split "`n" | Select-Object -First 30) -join "`n"
+              Write-Output "::error title=test $($tc.classname -replace '[:,]', '_').$($tc.name)::$(Esc $head)"
+              $count++
+            }
+          }
+          foreach ($log in 'patch', 'tests', 'native') {
+            $path = "logs/$log.log"
+            if (Test-Path $path) {
+              $tail = (Get-Content -LiteralPath $path -Tail 60) -join "`n"
+              Write-Output "::error title=$log.log tail::$(Esc $tail)"
+            }
+          }
+
       - uses: actions/upload-artifact@v6
         if: always()
         with:
