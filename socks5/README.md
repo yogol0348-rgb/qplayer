@@ -15,6 +15,7 @@
 
 ## 维护
 
-- 补丁打不上（上游改了同一处代码）时，工作流会在本仓库开一个 Issue，附上失败日志。
+- 补丁基于上游 v3（Kotlin Multiplatform 版，`kmp/`）。v3.0.0 整体重写过一次，旧的 v1/v2 补丁已替换。
+- 补丁打不上或编译失败时，工作流会在本仓库开一个 Issue 并附上失败日志。**需要在 Settings → General → Features 里勾选 Issues**，否则只能在 Actions 页面看到红色的失败记录。
 - 手动重编：Actions → SOCKS5 Windows build → Run workflow（可指定上游标签、强制重建）。
 - 修改 `socks5/` 下的文件并推送到 `master` 会自动重编当前版本。

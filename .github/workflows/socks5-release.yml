@@ -1,7 +1,7 @@
 # Follows TIMER-err/qplayer releases and publishes a Windows build with the
 # GitHub-only SOCKS5 proxy patch (socks5/patches) as <tag>-socks5 in this fork.
 # The patched app checks this fork's releases for updates, so in-app updates
-# keep the patch. A patch that no longer applies opens an issue here.
+# keep the patch. Failures open an issue here (enable Issues in Settings).
 name: SOCKS5 Windows build
 
 on:
@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
       build: ${{ steps.pick.outputs.build }}
     steps:
       # GitHub disables schedules after 60 days without repository activity;
@@ -53,13 +54,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
-          # A push changes the patch or this workflow: rebuild the current release.
+          # A push changes the patch: rebuild the current release.
           FORCE: ${{ inputs.force || github.event_name == 'push' }}
         run: |
           tag="$INPUT_TAG"
           [ -n "$tag" ] || tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
-          [ -n "$tag" ] || { echo "::error::no upstream release found"; exit 1; }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$tag" =~ ^v${number}\.${number}\.${number}(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "::error::unexpected upstream tag '$tag'"; exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}-socks5"
+          } >> "$GITHUB_OUTPUT"
           if gh release view "$tag-socks5" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && [ "$FORCE" != true ]; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "$tag-socks5 is already published"
@@ -68,17 +75,58 @@ jobs:
             echo "building $tag-socks5"
           fi
 
+  # LGPL: ship the FFmpeg source matching the bundled libraries, as upstream does.
+  ffmpeg-source:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      ASSET_PREFIX: QPlayer-${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.tag }}
+          persist-credentials: false
+          sparse-checkout: kmp/desktopAudio/src/main/native
+
+      - name: Prepare the corresponding FFmpeg source
+        run: |
+          recipe=kmp/desktopAudio/src/main/native/FFmpeg.cmake
+          version=$(awk '$1 == "set(ffmpeg_version" {sub(/\)$/, "", $2); print $2}' "$recipe")
+          checksum=$(awk '$1 == "set(ffmpeg_sha256" {sub(/\)$/, "", $2); print $2}' "$recipe")
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ && "$checksum" =~ ^[a-f0-9]{64}$ ]]
+          tmp=$(mktemp -d)
+          source_dir="ffmpeg-$version"
+          curl --fail --silent --show-error --location \
+            "https://ffmpeg.org/releases/$source_dir.tar.xz" -o "$tmp/upstream.tar.xz"
+          printf '%s  %s\n' "$checksum" "$tmp/upstream.tar.xz" | sha256sum --check
+          tar -xJf "$tmp/upstream.tar.xz" -C "$tmp"
+          cp "$recipe" "$tmp/$source_dir/QPlayer-FFmpeg.cmake"
+          cp kmp/desktopAudio/src/main/native/FFmpeg-NOTICE.txt "$tmp/$source_dir/"
+          mkdir -p dist
+          tar -C "$tmp" -cf - "$source_dir" | xz -1 > "dist/$ASSET_PREFIX-ffmpeg-source.tar.xz"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ffmpeg-source
+          path: dist/*
+          if-no-files-found: error
+
   windows:
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     env:
       TAG: ${{ needs.check.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      QPLAYER_VERSION: ${{ needs.check.outputs.version }}
+      ASSET_PREFIX: QPlayer-${{ needs.check.outputs.version }}
     steps:
       - name: Keep LF line endings (patches must apply byte-exact)
-        shell: bash
         run: git config --global core.autocrlf false
 
       - name: Checkout fork (patches)
@@ -92,57 +140,66 @@ jobs:
           repository: ${{ env.UPSTREAM }}
           ref: ${{ needs.check.outputs.tag }}
           path: src
+          submodules: true
+          persist-credentials: false
           # Full history lets git apply --3way find the patch's pre-image blobs.
           fetch-depth: 0
 
       - name: Apply SOCKS5 patches
-        id: patch
-        shell: bash
         working-directory: src
         run: |
-          set -euo pipefail
           mkdir -p ../logs
-          git config user.name "socks5-build"
-          git config user.email "socks5-build@users.noreply.github.com"
           for p in ../fork/socks5/patches/*.patch; do
             echo "applying $p"
-            if ! git apply --3way --whitespace=nowarn "$p" > "../logs/patch.log" 2>&1; then
+            if ! git apply --3way --whitespace=nowarn "$p" > ../logs/patch.log 2>&1; then
               cat ../logs/patch.log
               git status --short >> ../logs/patch.log || true
               echo "::error::$(basename "$p") does not apply to $TAG"
               exit 1
             fi
+            cat ../logs/patch.log
           done
           if git diff --name-only --diff-filter=U | grep -q .; then
-            echo "::error::unresolved conflicts"; git diff --name-only --diff-filter=U | tee -a ../logs/patch.log; exit 1
+            git diff --name-only --diff-filter=U | tee -a ../logs/patch.log
+            echo "::error::unresolved conflicts"; exit 1
           fi
-          # In-app update checks follow this fork, so updates keep the patch.
-          f=player-core/src/main/java/dev/t1m3/qplayer/bridge/ReleaseUpdateChecker.java
-          grep -q "repos/$UPSTREAM/releases/latest" "$f" || { echo "::error::release API URL not found in $f" | tee -a ../logs/patch.log; exit 1; }
-          sed -i "s#repos/$UPSTREAM/releases/latest#repos/$GITHUB_REPOSITORY/releases/latest#" "$f"
-          grep -n "releases/latest" "$f"
+          # In-app updates (check, download and installer verification) follow this fork.
+          f=$(git ls-files '*/ReleaseUpdateChecker.java' | grep -v '/test/' | head -1)
+          grep -q "repos/$UPSTREAM/releases/latest" "$f" ||
+            { echo "::error::release API URL not found in $f" | tee -a ../logs/patch.log; exit 1; }
+          sed -i "s#$UPSTREAM/releases#$GITHUB_REPOSITORY/releases#g" "$f"
+          grep -n "/releases" "$f"
           git status --short
 
       - name: Read upstream toolchain pins
         id: pins
-        shell: bash
         run: |
           wf=src/.github/workflows/release.yml
-          block=$(awk '/graalvm\/setup-graalvm/{f=1} f&&/^[[:space:]]+-[[:space:]]+name:/{exit} f' "$wf")
+          block=$(awk '/graalvm\/setup-graalvm/{f=1} f&&/^[[:space:]]+-[[:space:]]+(name|uses|id):/&&!/setup-graalvm/{exit} f' "$wf")
           gv=$(sed -nE "s/^[[:space:]]+version:[[:space:]]*'?([^' ]+)'?.*/\1/p" <<< "$block" | head -1)
           jv=$(sed -nE "s/^[[:space:]]+java-version:[[:space:]]*'?([^' ]+)'?.*/\1/p" <<< "$block" | head -1)
-          wv=$(grep -oE 'Microsoft\.Web\.WebView2 -Version [0-9.]+' "$wf" | head -1 | awk '{print $3}')
-          echo "graalvm=${gv:-25.4.4.1.1}" >> "$GITHUB_OUTPUT"
-          echo "java=${jv:-25}" >> "$GITHUB_OUTPUT"
-          echo "webview2=${wv:-1.0.2592.51}" >> "$GITHUB_OUTPUT"
+          wv=$(grep -oE "Microsoft\.Web\.WebView2 -Version [0-9.]+|\\\$version = '[0-9.]+'" "$wf" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          {
+            echo "graalvm=${gv:-25.4.4.1.1}"
+            echo "graalvm_java=${jv:-25}"
+            echo "webview2=${wv:-1.0.2592.51}"
+          } >> "$GITHUB_OUTPUT"
           echo "graalvm=${gv:-?} java=${jv:-?} webview2=${wv:-?}"
 
-      - name: Set up GraalVM
+      - id: jdk
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Set up desktop GraalVM
         uses: graalvm/setup-graalvm@v1
         with:
           distribution: graalvm-community
           version: ${{ steps.pins.outputs.graalvm }}
-          java-version: ${{ steps.pins.outputs.java }}
+          java-version: ${{ steps.pins.outputs.graalvm_java }}
           check-for-updates: 'false'
           native-image-job-reports: 'false'
 
@@ -151,79 +208,123 @@ jobs:
         with:
           arch: x64
 
-      - name: Install WebView2 build SDK
-        shell: pwsh
-        run: |
-          $v = '${{ steps.pins.outputs.webview2 }}'
-          $sdkRoot = "$env:RUNNER_TEMP\webview2-sdk"
-          nuget install Microsoft.Web.WebView2 -Version $v -OutputDirectory $sdkRoot -NonInteractive -Source https://api.nuget.org/v3/index.json
-          if ($LASTEXITCODE -ne 0) { throw "WebView2 SDK download failed" }
-          "WEBVIEW2_SDK=$sdkRoot\Microsoft.Web.WebView2.$v" >> $env:GITHUB_ENV
-          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
-          "CXX=cl.exe" >> $env:GITHUB_ENV
-
-      - name: Cache Maven repository
-        uses: actions/cache@v5
+      - name: Set up MSYS2 for FFmpeg
+        id: msys2
+        uses: msys2/setup-msys2@v2
         with:
-          path: ~/.m2/repository
-          key: Windows-m2-socks5-${{ hashFiles('src/**/pom.xml') }}
-          restore-keys: Windows-m2-socks5-
+          msystem: MSYS
+          install: make nasm diffutils
 
-      - name: Build core and run proxy tests
-        shell: bash
-        working-directory: src
-        run: |
-          set -o pipefail
-          mvn -B -ntp -DskipTests -pl player-core -am install 2>&1 | tee ../logs/core.log
-          mvn -B -ntp -pl player-core surefire:test \
-            -Dtest='NetworkProxyTest,GitHubDownloadUrlsTest' -Dsurefire.failIfNoSpecifiedTests=false 2>&1 | tee ../logs/tests.log
-
-      - name: Compile native app
-        shell: bash
-        working-directory: src
-        run: |
-          set -o pipefail
-          VER="${TAG#v}"
-          mvn -B -ntp -DskipTests -Dqplayer.app.version="$VER" -pl desktop-host -am -Pdist package 2>&1 | tee ../logs/native.log
-
-      - name: Smoke native executable
-        shell: bash
-        working-directory: src
-        run: desktop-host/target/qplayer.exe --build-smoke 2>&1 | tail -20
-
-      - name: Package zip and installer
+      - name: Install WebView2 SDK
         shell: pwsh
-        working-directory: src
         run: |
-          $ver = $env:TAG -replace '^v',''
-          $env:QPLAYER_VERSION = $ver
-          powershell -ExecutionPolicy Bypass -File desktop-host/dist/package-windows.ps1
-          if ($LASTEXITCODE -ne 0) { throw "package-windows.ps1 failed" }
-          choco install innosetup -y --no-progress
+          $version = '${{ steps.pins.outputs.webview2 }}'
+          $sdkRoot = Join-Path $env:RUNNER_TEMP 'webview2-sdk'
+          nuget install Microsoft.Web.WebView2 -Version $version -OutputDirectory $sdkRoot -NonInteractive -Source https://api.nuget.org/v3/index.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "WEBVIEW2_SDK=$sdkRoot\Microsoft.Web.WebView2.$version" >> $env:GITHUB_ENV
+          'CMAKE_GENERATOR=Ninja' >> $env:GITHUB_ENV
+
+      - name: Set up Inno Setup
+        shell: pwsh
+        run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          & "$iscc" /DAppVersion="$ver-socks5" `
-            /DSourceFolder="$PWD\desktop-host\target\QPlayer" `
-            /DIconFile="$PWD\desktop-host\src\main\resources\app-icon.ico" `
-            "desktop-host\dist\qplayer.iss"
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed ($LASTEXITCODE)" }
-          New-Item -ItemType Directory -Force ..\out | Out-Null
-          Copy-Item desktop-host\target\QPlayer-windows-x64.zip ..\out\
-          Copy-Item desktop-host\dist\QPlayer-windows-x64-setup.exe ..\out\
-          Get-ChildItem ..\out | Format-Table Name, Length
+          if (!(Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (!(Test-Path -LiteralPath $iscc -PathType Leaf)) { throw 'Inno Setup 6 compiler not found' }
+          "QPLAYER_ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Run proxy tests
+        working-directory: src/kmp
+        env:
+          QPLAYER_JAVA21_HOME: ${{ steps.jdk.outputs.path }}
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --console=plain -Dorg.gradle.java.installations.fromEnv=QPLAYER_JAVA21_HOME \
+            :core:test --tests 'dev.t1m3.qplayer.util.*' --tests 'dev.t1m3.qplayer.bridge.ReleaseUpdateCheckerTest' \
+            2>&1 | tee ../../logs/tests.log
+
+      - name: Build native app
+        working-directory: src/kmp
+        env:
+          QPLAYER_JAVA21_HOME: ${{ steps.jdk.outputs.path }}
+          QPLAYER_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --console=plain -Dorg.gradle.java.installations.fromEnv=QPLAYER_JAVA21_HOME \
+            "-Pqplayer.version=$QPLAYER_VERSION" :desktopApp:createGraalvmNativeDistributable \
+            2>&1 | tee ../../logs/native.log
+
+      - name: Stage Windows packages
+        working-directory: src/kmp
+        shell: pwsh
+        run: |
+          $app = 'desktopApp/build/compose/binaries/main/graalvm-app/QPlayer'
+          if (!(Test-Path "$app/qplayer.exe" -PathType Leaf)) { throw 'Native QPlayer executable not found' }
+          $dist = (New-Item -ItemType Directory -Path dist -Force).FullName
+          $stem = "${env:ASSET_PREFIX}-windows-x64"
+          Compress-Archive -Path $app -DestinationPath "$dist/$stem-portable.zip" -CompressionLevel Fastest
+          & $env:QPLAYER_ISCC "/DAppVersion=$env:QPLAYER_VERSION" "/O$dist" "/F$stem-setup" 'desktopApp/windows/qplayer.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem $dist | Format-Table Name, Length
+
+      - name: Verify Windows upgrades the existing installation
+        working-directory: src/kmp
+        shell: pwsh
+        run: |
+          ./desktopApp/windows/verify-upgrade.ps1 -Version $env:QPLAYER_VERSION `
+            -Installer "dist/${env:ASSET_PREFIX}-windows-x64-setup.exe" `
+            -Application 'desktopApp/build/compose/binaries/main/graalvm-app/QPlayer/qplayer.exe'
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows
+          path: src/kmp/dist/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: logs
+          path: logs/*
+          if-no-files-found: ignore
+
+  publish:
+    needs: [check, ffmpeg-source, windows]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows
+          path: out
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: ffmpeg-source
+          path: out
 
       - name: Publish release
-        shell: bash
         run: |
           set -euo pipefail
+          prefix="QPlayer-$VERSION"
+          for f in "$prefix-windows-x64-setup.exe" "$prefix-windows-x64-portable.zip" "$prefix-ffmpeg-source.tar.xz"; do
+            [ -s "out/$f" ] || { echo "::error::missing $f"; exit 1; }
+          done
           rel="$TAG-socks5"
-          ver="${TAG#v}"
           upstream_notes=$(gh api "repos/$UPSTREAM/releases/tags/$TAG" --jq .body 2>/dev/null || true)
           {
-            echo "QPlayer $ver（Windows）+ GitHub SOCKS5 代理补丁。"
+            echo "QPlayer ${TAG#v}（Windows）+ GitHub SOCKS5 代理补丁。"
             echo
-            echo "- 设置 → 关于 → 网络 → SOCKS5 代理：检查更新、下载更新、插件目录与安装经此代理访问 GitHub。"
+            echo "- 设置 → 关于 → 网络 → SOCKS5 代理：检查更新、下载更新、插件目录和插件安装经此代理访问 GitHub。"
             echo "- 应用内更新检查本仓库的发布，更新后补丁仍在。"
-            echo "- 基于上游 [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG)，构建于 [${GITHUB_SHA:0:7}]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)。"
+            echo "- 基于上游 [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG)，[构建记录]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)。"
+            echo "- 桌面版使用 [FFmpeg](https://ffmpeg.org/) 提供的库，许可为 LGPL 2.1 或更高版本，对应源码见本发布的 \`$prefix-ffmpeg-source.tar.xz\`。"
             echo
             echo "---"
             echo
@@ -232,19 +333,30 @@ jobs:
           if gh release view "$rel" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release delete "$rel" -R "$GITHUB_REPOSITORY" --cleanup-tag -y
           fi
-          gh release create "$rel" out/QPlayer-windows-x64-setup.exe out/QPlayer-windows-x64.zip \
-            -R "$GITHUB_REPOSITORY" --title "QPlayer $ver + SOCKS5" \
-            --notes-file notes.md --latest
+          gh release create "$rel" out/* -R "$GITHUB_REPOSITORY" \
+            --title "QPlayer ${TAG#v} + SOCKS5" --notes-file notes.md --latest
+
+  report:
+    needs: [check, ffmpeg-source, windows, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: logs
+          path: logs
 
       - name: Report failure as an issue
-        if: failure()
-        shell: bash
         run: |
-          title="SOCKS5 构建失败：$TAG"
+          title="SOCKS5 构建失败：${TAG:-未知版本}"
           {
-            echo "自动构建 \`$TAG-socks5\` 失败：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "自动构建 \`${TAG:-?}-socks5\` 失败：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            for f in logs/patch.log logs/tests.log logs/native.log logs/core.log; do
+            for f in logs/patch.log logs/tests.log logs/native.log; do
               [ -s "$f" ] || continue
               echo "<details><summary>$f（末尾 80 行）</summary>"
               echo
@@ -254,6 +366,11 @@ jobs:
               echo "</details>"
             done
           } > issue.md
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != true ]; then
+            echo "::error::Issues are disabled in this repository; enable them in Settings to get failure reports"
+            cat issue.md
+            exit 1
+          fi
           existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number' || true)
           if [ -n "$existing" ]; then
             gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file issue.md
